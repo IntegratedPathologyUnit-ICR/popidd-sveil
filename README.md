@@ -6,9 +6,9 @@ Sveil (slide veil): a tool for anonymising histopathology slides
 
 [![CI](https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil/actions/workflows/test.yaml/badge.svg)](https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil/actions/workflows/test.yaml)
 
-Whole slide images often include a photograph of the glass slide, label included, and the label can carry patient identifiers. Sveil finds that image in a TIFF-based slide and overwrites its encoded bytes with a blank JPEG of the same size, padded with zeros. Every other byte of the file stays as it was. The changed page is then decoded to check that it is valid and blank.
+Whole slide images often include a photograph of the glass slide, label included, and the label can carry patient identifiers. Sveil finds that image in a TIFF-based slide and overwrites its encoded bytes, in the same space, with a JPEG in which everything but the scanned tissue is white. That tissue is already in the slide at full resolution. When the slide does not record which area was scanned, the whole image is blanked. Sveil also clears the label text that NDPI scanners store in the metadata: the decoded barcode and the slide reference. Every other byte of the file stays as it was, and the result is decoded to check that the label is gone.
 
-Sveil currently supports Hamamatsu NDPI and generic TIFF slides. Aperio SVS detection is in progress and raises [`UnsupportedSlideError`](https://integratedpathologyunit-icr.github.io/popidd-sveil/core.html#unsupportedslideerror) for now. Sveil removes the label image only, so check file names and other metadata separately.
+Sveil currently supports Hamamatsu NDPI and generic TIFF slides. Aperio SVS detection is in progress and raises [`UnsupportedSlideError`](https://integratedpathologyunit-icr.github.io/popidd-sveil/core.html#unsupportedslideerror) for now. Sveil does not change file names or other metadata, such as scan dates, so check those separately.
 
 ## Install
 
@@ -40,16 +40,16 @@ with TemporaryDirectory() as directory:
     result = remove_label(slide, output=Path(directory) / "anonymised.ndpi")
     with tifffile.TiffFile(slide) as before, tifffile.TiffFile(result.output_path) as after:
         label, blank = before.pages[result.label_page].asarray(), after.pages[result.label_page].asarray()
-result.label_page, result.detection_method
+result.label_page, result.label_content, result.redacted_tags
 ```
 
 ```output
-(6, 'ndpi-aspect-ratio-and-colour')
+(6, 'scanned-area', ('NDPI barcode', 'NDPI reference'))
 ```
 
-![](index_files/89c52b2a9667.jpg)
+![](index_files/de464affe5df.jpg)
 
-Page 6 of this slide is the photograph of the slide with its label; in the copy it is blank, and the source slide is unchanged. Slide `Hamamatsu-2.ndpi` from the [OpenSlide test data](https://openslide.cs.cmu.edu/download/openslide-testdata/), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+Page 6 of this slide is the photograph of the slide with its label. In the copy, only the tissue that was scanned is left, and the label text in the metadata is cleared (`result.redacted_tags`); the source slide is unchanged. Slide `Hamamatsu-2.ndpi` from the [OpenSlide test data](https://openslide.cs.cmu.edu/download/openslide-testdata/), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
 
 ## Documentation
 
