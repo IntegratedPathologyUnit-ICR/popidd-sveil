@@ -6,9 +6,9 @@ Sveil (slide veil): a tool for anonymising histopathology slides
 
 [![PyPI](https://img.shields.io/pypi/v/popidd-sveil)](https://pypi.org/project/popidd-sveil/) [![Python versions](https://img.shields.io/pypi/pyversions/popidd-sveil)](https://pypi.org/project/popidd-sveil/) [![CI](https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil/actions/workflows/test.yaml/badge.svg)](https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil/actions/workflows/test.yaml) [![Coverage](https://codecov.io/gh/IntegratedPathologyUnit-ICR/popidd-sveil/graph/badge.svg)](https://codecov.io/gh/IntegratedPathologyUnit-ICR/popidd-sveil)
 
-Whole slide images often include a photograph of the glass slide, label included, and the label can carry patient identifiers. Sveil finds that image in a TIFF-based slide and overwrites its encoded bytes, in the same space, with a JPEG in which everything but the scanned tissue is white. That tissue is already in the slide at full resolution. When the slide does not record which area was scanned, the whole image is blanked. Sveil also clears the label text that NDPI scanners store in the metadata: the decoded barcode and the slide reference. Every other byte of the file stays as it was, and the result is decoded to check that the label is gone.
+Whole slide images often include photographs of the glass slide, label included, and the label can carry patient identifiers. Sveil finds the pages of a TIFF-based slide that show the label, such as a photograph of the label and the *macro*, a photograph of the whole slide, and overwrites their encoded bytes, in the same space, with images in which everything but the scanned tissue is white, encoded the way the originals were. That tissue is already in the slide at full resolution. When the slide does not record which area was scanned, the whole image is blanked. Sveil also clears the label text that NDPI scanners store in the metadata: the decoded barcode and the slide reference. Every other byte of the file stays as it was, and the result is decoded to check that the label is gone.
 
-Sveil currently supports Hamamatsu NDPI and generic TIFF slides. Aperio SVS detection is in progress and raises [`UnsupportedSlideError`](https://integratedpathologyunit-icr.github.io/popidd-sveil/core.html#unsupportedslideerror) for now. Sveil does not change file names or other metadata, such as scan dates, so check those separately.
+Sveil supports Hamamatsu NDPI, Aperio SVS and OME-TIFF slides, and other TIFF slides, such as Huron's, that store the label or macro as a page of its own, uncompressed or compressed with LZW, Deflate or JPEG. Labels stored elsewhere, such as inside the XML metadata of some Philips TIFF files, are not found. Sveil does not change file names or other metadata, such as scan dates or the `Filename` in Aperio's image descriptions, so check those separately.
 
 ## Install
 
@@ -22,7 +22,7 @@ or add it to a uv project with `uv add popidd-sveil`. For the latest development
 
 ## How to use
 
-[`remove_label`](https://integratedpathologyunit-icr.github.io/popidd-sveil/core.html#remove_label) finds the label page and writes an anonymised copy next to the slide (`<name>.sveil.<ext>`) or to `output`; `mode="in-place"` changes the slide itself. Here it runs on a public NDPI slide from the OpenSlide test data (downloaded once and cached, 203 MB), writing into a temporary directory:
+[`remove_label`](https://integratedpathologyunit-icr.github.io/popidd-sveil/core.html#remove_label) finds the pages that show the label and writes an anonymised copy next to the slide (`<name>.sveil.<ext>`) or to `output`; `mode="in-place"` changes the slide itself. Here it runs on a public NDPI slide from the OpenSlide test data (downloaded once and cached, 203 MB), writing into a temporary directory:
 
 ```python
 from pathlib import Path
@@ -38,29 +38,30 @@ from popidd_sveil.data import fetch_openslide_sample
 slide = fetch_openslide_sample("Hamamatsu-2.ndpi")
 with TemporaryDirectory() as directory:
     result = remove_label(slide, output=Path(directory) / "anonymised.ndpi")
+    (page,) = result.label_pages
     with tifffile.TiffFile(slide) as before, tifffile.TiffFile(result.output_path) as after:
-        label, blank = before.pages[result.label_page].asarray(), after.pages[result.label_page].asarray()
-result.label_page, result.label_content, result.redacted_tags
+        label, blank = before.pages[page].asarray(), after.pages[page].asarray()
+result.label_pages, result.label_content, result.redacted_tags
 ```
 
 ```output
-(6, 'scanned-area', ('NDPI barcode', 'NDPI reference'))
+((6,), 'scanned-area', ('NDPI barcode', 'NDPI reference'))
 ```
 
 ![](index_files/de464affe5df.jpg)
 
-Page 6 of this slide is the photograph of the slide with its label. In the copy, only the tissue that was scanned is left, and the label text in the metadata is cleared (`result.redacted_tags`); the source slide is unchanged. Slide `Hamamatsu-2.ndpi` from the [OpenSlide test data](https://openslide.cs.cmu.edu/download/openslide-testdata/), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+Page 6 of this slide is the photograph of the slide with its label. In the copy, only the tissue that was scanned is left, and the label text in the metadata is cleared (`result.redacted_tags`); the source slide is unchanged. Slide `Hamamatsu-2.ndpi` from the [OpenSlide test data](https://openslide.cs.cmu.edu/download/openslide-testdata/), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). The [Core](https://integratedpathologyunit-icr.github.io/popidd-sveil/core.html) documentation shows the same on SVS, TIFF and OME-TIFF slides, each with a label and a macro to blank.
 
 ## Documentation
 
 The documentation is at [https://integratedpathologyunit-icr.github.io/popidd-sveil/](https://integratedpathologyunit-icr.github.io/popidd-sveil/):
 
-- [Core](https://integratedpathologyunit-icr.github.io/popidd-sveil/core.html): slide inspection, label detection for each format, and label replacement.
-- [Data](https://integratedpathologyunit-icr.github.io/popidd-sveil/data.html): the public sample slide used in the examples and tests, and its licence.
+- [Core](https://integratedpathologyunit-icr.github.io/popidd-sveil/core.html): slide inspection, label detection for each format, label replacement, and examples on NDPI, SVS, TIFF and OME-TIFF slides.
+- [Data](https://integratedpathologyunit-icr.github.io/popidd-sveil/data.html): the public sample slides used in the examples and tests, and their licences.
 
 ## Development
 
-popidd-sveil is written with [nbdev](https://nbdev.fast.ai) and managed with [uv](https://docs.astral.sh/uv/): the notebooks in `nbs/` are the source of the package, its documentation and its tests.
+popidd-sveil is written with [nbdev](https://nbdev.fast.ai) and managed with [uv](https://docs.astral.sh/uv/): the notebooks in `nbs/` are the source of the package, its documentation and its tests. It was created from the [uvnb](https://github.com/fercrcode/uvnb) template, whose [TEMPLATE.md](https://github.com/fercrcode/uvnb/blob/main/TEMPLATE.md) explains this workflow, the CI and the release process in more detail.
 
 ```sh
 uv sync                       # install the package with the dev and examples groups
