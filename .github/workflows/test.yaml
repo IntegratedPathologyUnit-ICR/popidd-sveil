@@ -1,0 +1,130 @@
+name: CI
+# Runs on pushes to every branch and on pull requests (which test the merge with the base branch).
+# The Release workflow also calls it, so nothing is published unless these jobs pass.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # When Release calls this workflow, github.workflow is "Release", so the group differs from the one of the CI run
+  # for the same push, and neither cancels the other. (Release itself uses a fixed group name for that reason.)
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    # Same hooks as locally: notebooks are clean, library is in sync with notebooks, ruff passes.
+    name: Notebooks clean & exported, lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - run: uv run pre-commit run --all-files --show-diff-on-failure
+
+  sample-data:
+    # Fills the cache with the sample slides once, so the test jobs below restore them instead of each downloading
+    # them (popidd_sveil.data: this repository's `sample-data` release first, the much slower OpenSlide server second).
+    name: Sample data
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/popidd-sveil
+          key: sample-data-${{ hashFiles('popidd_sveil/data.py') }}
+          # After data.py changes, start from the previous cache: pooch checks each file's hash and fetches only
+          # what is missing. (A branch can restore caches saved on itself or on main, not on other branches.)
+          restore-keys: sample-data-
+      - name: Download missing samples
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          uv run --locked --no-default-groups --group examples python - <<'EOF'
+          import requests
+          from popidd_sveil.data import OPENSLIDE_SAMPLES, SAMPLE_DATA_MIRROR, fetch_openslide_sample
+
+          for name in OPENSLIDE_SAMPLES:
+              mirror = SAMPLE_DATA_MIRROR + name
+              if not requests.head(mirror, allow_redirects=True, timeout=30).ok:
+                  print(f"::warning title=Sample data::{mirror} is unavailable: downloading from OpenSlide (slow)")
+              print(name, fetch_openslide_sample(name).stat().st_size, "bytes")
+          EOF
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    needs: sample-data
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    env:
+      # This run's coverage goes to the job summary, and Release uploads it to Codecov.
+      COVERAGE_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --locked
+      # The sample slides the notebooks use, cached by the sample-data job above (restored only, never saved here).
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/popidd-sveil
+          key: sample-data-${{ hashFiles('popidd_sveil/data.py') }}
+          restore-keys: sample-data-
+      # --n-workers 0 runs notebooks in-process so coverage can see the package code they call.
+      - run: uv run coverage run -m nbdev.test --n-workers 0
+      - name: Coverage summary
+        if: matrix.python-version == env.COVERAGE_PYTHON
+        run: |
+          echo "### Coverage (Python $COVERAGE_PYTHON)" >> "$GITHUB_STEP_SUMMARY"
+          uv run coverage report --format=markdown --no-skip-covered --fail-under=0 >> "$GITHUB_STEP_SUMMARY"
+      - name: Coverage check (fail_under in pyproject.toml)
+        run: uv run coverage report
+      - name: Save coverage.xml for Release
+        if: matrix.python-version == env.COVERAGE_PYTHON
+        run: uv run coverage xml
+      - if: matrix.python-version == env.COVERAGE_PYTHON
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          retention-days: 7
+
+  release-preview:
+    # Says on the pull request whether merging it will publish a new version.
+    name: Release preview
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        uses: ./.github/actions/package-version
+      - env:
+          NAME: ${{ steps.version.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          RELEASED: ${{ steps.version.outputs.released }}
+          ENABLED: ${{ vars.PYPI_RELEASES }}
+        run: |
+          if [ "$RELEASED" = true ]; then
+            message="$TAG is already released, so merging publishes nothing. To release, bump the version with \`uv run nbdev-bump-version\`."
+            echo "::notice title=No release::$message"
+          elif [ "$ENABLED" != true ]; then
+            message="$TAG is new, but releases are off (repository variable PYPI_RELEASES is not 'true'), so merging publishes nothing."
+            echo "::notice title=Releases off::$message"
+          else
+            message="Merging publishes $NAME $VERSION to PyPI and tags $TAG, once tests pass on main."
+            echo "::notice title=Release $TAG::$message"
+          fi
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
