@@ -10,13 +10,14 @@ __all__ = ['SveilError', 'UnsupportedSlideError', 'LabelNotFoundError', 'Ambiguo
            'OperationMode', 'SlideFormat', 'PageInfo', 'SlideInfo', 'LabelLocation', 'AnonymizationResult',
            'ImageReplacement', 'TagRedaction', 'inspect_slide', 'slide_report', 'aspect_ratios_match',
            'group_pages_by_aspect_ratio', 'find_pyramid_pages', 'find_associated_pages', 'is_colour_page',
-           'find_ndpi_label_page', 'find_svs_label_page', 'find_tiff_label_page', 'find_label_page',
-           'describe_label_candidate', 'validate_label_page_for_replacement', 'find_ndpi_map_page', 'scanned_area_mask',
-           'prepare_scanned_area', 'encode_jpeg', 'create_blank_jpeg', 'prepare_replacement', 'validate_replacement',
-           'apply_replacement', 'find_identifying_tags', 'redact_tags', 'default_output_path', 'prepare_output_path',
-           'validate_processed_slide', 'validate_blank_page', 'label_detection_method', 'remove_label']
+           'find_ndpi_label_page', 'find_tiff_label_pages', 'find_label_pages', 'describe_label_pages',
+           'validate_label_page_for_replacement', 'find_ndpi_map_page', 'scanned_area_mask', 'prepare_scanned_area',
+           'prepare_replacement', 'validate_replacement', 'apply_replacement', 'find_identifying_tags', 'redact_tags',
+           'default_output_path', 'prepare_output_path', 'validate_processed_slide', 'validate_blank_page',
+           'label_detection_method', 'remove_label']
 
 # %% ../nbs/00_core.ipynb #da4d26dd
+import re
 import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -97,6 +98,8 @@ class SlideFormat(str, Enum):
         Aperio or Leica SVS format.
     NDPI
         Hamamatsu NDPI format.
+    OME_TIFF
+        OME-TIFF format, whose OME-XML metadata names its images.
     TIFF
         Generic TIFF or TIFF-based slide format.
 
@@ -108,6 +111,7 @@ class SlideFormat(str, Enum):
 
     SVS = "svs"
     NDPI = "ndpi"
+    OME_TIFF = "ome-tiff"
     TIFF = "tiff"
 
 
@@ -146,6 +150,9 @@ class PageInfo:
         File offsets of the encoded image segments.
     byte_counts
         Encoded lengths of the image segments.
+    name
+        Name of the image that starts at this page in OME-XML metadata,
+        such as ``"label"`` or ``"macro"``; empty in other formats.
 
     See Also
     --------
@@ -168,6 +175,7 @@ class PageInfo:
     magnification: float | None
     offsets: tuple[int, ...]
     byte_counts: tuple[int, ...]
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -221,7 +229,7 @@ class LabelLocation:
     See Also
     --------
     `PageInfo`
-    `find_label_page`
+    `find_label_pages`
     """
 
     page_index: int
@@ -245,18 +253,19 @@ class AnonymizationResult:
         Detected slide format.
     mode
         Operation mode used to process the slide.
-    label_page
-        Zero-based index of the replaced label page.
+    label_pages
+        Zero-based indexes of the replaced pages: every page that shows the
+        slide label, such as the label image and the macro.
     detection_method
-        Name of the rule used to detect the label page.
+        Name of the rule used to detect the label pages.
     original_bytes
-        Number of bytes allocated to the original encoded image.
+        Number of bytes allocated to the original encoded pages.
     replacement_bytes
-        Number of bytes used by the encoded replacement image.
+        Number of bytes used by the encoded replacement pages.
     label_content
-        What the replaced page shows: ``"scanned-area"`` when the area the
-        scanner imaged was kept (see `prepare_scanned_area`), otherwise
-        ``"blank"``.
+        What the replaced pages show: ``"scanned-area"`` when the area the
+        scanner imaged was kept in the macro (see `prepare_scanned_area`),
+        otherwise ``"blank"``.
     redacted_tags
         Names of the identifying metadata tags that were cleared (see
         `find_identifying_tags`).
@@ -272,7 +281,7 @@ class AnonymizationResult:
     output_path: Path
     format: SlideFormat
     mode: OperationMode
-    label_page: int
+    label_pages: tuple[int, ...]
     detection_method: str
     original_bytes: int
     replacement_bytes: int
@@ -283,18 +292,20 @@ class AnonymizationResult:
 @dataclass(frozen=True)
 class ImageReplacement:
     """
-    Describe an encoded image prepared for binary replacement.
+    Describe a page re-encoded, segment by segment, for binary replacement.
 
     Attributes
     ----------
     page_index
         Zero-based index of the page to replace.
-    offset
-        File offset at which the encoded image begins.
+    compression
+        Name of the page's compression scheme.
+    offsets
+        File offsets of the page's encoded segments (strips or tiles).
     allocated_bytes
-        Number of bytes allocated to the original encoded image.
-    encoded_image
-        Encoded replacement image data.
+        Number of bytes that each original segment occupies.
+    segments
+        Encoded replacement segments, each no larger than its allocation.
 
     See Also
     --------
@@ -303,9 +314,10 @@ class ImageReplacement:
     """
 
     page_index: int
-    offset: int
-    allocated_bytes: int
-    encoded_image: bytes
+    compression: str
+    offsets: tuple[int, ...]
+    allocated_bytes: tuple[int, ...]
+    segments: tuple[bytes, ...]
 
 
 @dataclass(frozen=True)
@@ -404,6 +416,8 @@ def _slide_format(
         return SlideFormat.SVS
     if slide.is_ndpi:
         return SlideFormat.NDPI
+    if slide.is_ome:
+        return SlideFormat.OME_TIFF
     if path.suffix.lower() in {".tif", ".tiff"}:
         return SlideFormat.TIFF
     raise UnsupportedSlideError(f"Unsupported slide format: {path}")
@@ -416,7 +430,7 @@ def inspect_slide(path: str | Path) -> SlideInfo:
     Parameters
     ----------
     path
-        Path to an SVS, NDPI, TIF, or TIFF slide.
+        Path to an SVS, NDPI, TIF, or TIFF slide (OME-TIFF included).
 
     Returns
     -------
@@ -437,7 +451,7 @@ def inspect_slide(path: str | Path) -> SlideInfo:
     `SlideInfo`
     `PageInfo`
     `slide_report`
-    `find_label_page`
+    `find_label_pages`
     """
     path = Path(path)
 
@@ -449,6 +463,12 @@ def inspect_slide(path: str | Path) -> SlideInfo:
 
     with tifffile.TiffFile(path) as slide:
         pages = []
+        # OME-XML names each image, such as "label" or "macro"; record the name on the image's first page
+        names = (
+            {cast(tifffile.TiffPage, series.keyframe).index: series.name for series in slide.series}
+            if slide.is_ome
+            else {}
+        )
 
         for index, page_or_frame in enumerate(slide.pages):
             page = cast(tifffile.TiffPage, page_or_frame)
@@ -487,6 +507,7 @@ def inspect_slide(path: str | Path) -> SlideInfo:
                     ),
                     offsets=tuple(int(value) for value in page.dataoffsets),
                     byte_counts=tuple(int(value) for value in page.databytecounts),
+                    name=names.get(index, ""),
                 )
             )
 
@@ -517,7 +538,7 @@ def slide_report(path: str | Path) -> str:
     --------
     `inspect_slide`
     `SlideInfo`
-    `describe_label_candidate`
+    `describe_label_pages`
     """
     info = inspect_slide(path)
     lines = [
@@ -547,6 +568,8 @@ def slide_report(path: str | Path) -> str:
                 f"  Encoded bytes: {sum(page.byte_counts)}",
             ]
         )
+        if page.name:
+            lines.append(f"  Name: {page.name!r}")
 
     return "\n".join(lines)
 
@@ -708,7 +731,7 @@ def find_associated_pages(
     See Also
     --------
     `find_pyramid_pages`
-    `find_label_page`
+    `find_label_pages`
     """
     pyramid_indexes = {
         page.index
@@ -748,8 +771,7 @@ def is_colour_page(page: PageInfo) -> bool:
     --------
     `PageInfo`
     `find_ndpi_label_page`
-    `find_svs_label_page`
-    `find_tiff_label_page`
+    `find_tiff_label_pages`
     """
     return page.samples_per_pixel >= 3 and page.photometric.upper() in _COLOUR_PHOTOMETRICS
 
@@ -795,7 +817,7 @@ def find_ndpi_label_page(
     `inspect_slide`
     `find_associated_pages`
     `is_colour_page`
-    `find_label_page`
+    `find_label_pages`
     """
     if info.format is not SlideFormat.NDPI:
         raise UnsupportedSlideError(f"Expected an NDPI file, received {info.format.value}")
@@ -819,197 +841,97 @@ def find_ndpi_label_page(
     return candidates[0]
 
 # %% ../nbs/00_core.ipynb #1d13ffd2
-def _description_identifies_label(
-    description: str,
-) -> bool:
+_ASSOCIATED_NAME = re.compile(r"^\s*(label|macro)\b", re.IGNORECASE | re.MULTILINE)
+
+
+def _associated_name(
+    text: str,
+) -> str | None:
     """
-    Test whether TIFF description text explicitly identifies a label.
+    Return ``"label"`` or ``"macro"`` when a line of `text` starts with that word.
+
+    Scanners name these images in TIFF descriptions (Aperio writes
+    ``"label 387x463"`` on the second line, Huron ``"macro 273x530"``,
+    Philips ``"Macro -offset=..."``), and converters in OME-XML image names.
 
     Parameters
     ----------
-    description
-        TIFF ImageDescription text.
+    text
+        TIFF ImageDescription text or OME-XML image name.
 
     Returns
     -------
-    bool
-        `True` when the description follows a recognised label pattern.
+    str or None
+        The name in lower case, or `None` if `text` names neither image.
     """
-    text = description.strip().lower()
+    match = _ASSOCIATED_NAME.search(text)
 
-    return (
-        text == "label"
-        or text.startswith("label ")
-        or text.startswith("label\n")
-        or text.startswith("label|")
-        or "\nlabel " in text
-    )
+    return None if match is None else match.group(1).lower()
 
 # %% ../nbs/00_core.ipynb #0764edb7
-# Need to make sure that the first page (meant to be the macro of just tissue)
-# will NEVER have PID, otherwise it might be best to remove it !!!
-# Also consider the fact that the images tend to be stored as stripped
-# LZW-compressed images, not JPEG
-def find_svs_label_page(
+def find_tiff_label_pages(
     info: SlideInfo,
     relative_tolerance: float = 0.01,
-) -> PageInfo:
+) -> tuple[PageInfo, ...]:
     """
-    Detect a probable label page in an SVS slide.
+    Detect the label and macro pages of an SVS, OME-TIFF or generic TIFF slide.
 
-    Detection prioritises a colour associated page with TIFF
-    NewSubfileType 1, followed by an explicit label description and
-    finally a unique eligible colour page outside the image pyramid.
+    Both images show the slide label. Pages outside the image pyramid are
+    selected when their OME-XML image name or TIFF description starts with
+    "label" or "macro", whatever their colour. If no page is named, the
+    unique colour page outside the pyramid is selected.
 
     Parameters
     ----------
     info
-        SVS slide metadata returned by `inspect_slide`.
+        Slide metadata returned by `inspect_slide`.
     relative_tolerance
         Maximum relative difference used for pyramid grouping.
 
     Returns
     -------
-    PageInfo
-        Metadata for the detected label page.
+    tuple of PageInfo
+        Metadata for the detected pages, in file order.
 
     Raises
     ------
     UnsupportedSlideError
-        If `info` does not describe an SVS slide.
+        If `info` describes an NDPI slide (see `find_ndpi_label_page`).
     LabelNotFoundError
-        If no plausible label page is found.
+        If no page is named and no colour page lies outside the pyramid.
     AmbiguousLabelError
-        If multiple plausible label pages are found.
+        If no page is named and several colour pages lie outside the
+        pyramid.
 
     See Also
     --------
     `find_associated_pages`
     `is_colour_page`
-    `find_label_page`
+    `find_label_pages`
     """
-    if info.format is not SlideFormat.SVS:
-        raise UnsupportedSlideError(f"Expected an SVS file, received {info.format.value}")
+    if info.format is SlideFormat.NDPI:
+        raise UnsupportedSlideError("NDPI slides need `find_ndpi_label_page`")
 
     associated = find_associated_pages(
         info,
         relative_tolerance,
     )
 
-    subfile_type_candidates = tuple(
-        page for page in associated if page.new_subfile_type == 1 and is_colour_page(page)
+    named = tuple(
+        page for page in associated if _associated_name(page.name) or _associated_name(page.description)
     )
 
-    if len(subfile_type_candidates) == 1:
-        return subfile_type_candidates[0]
-
-    if len(subfile_type_candidates) > 1:
-        indexes = ", ".join(str(page.index) for page in subfile_type_candidates)
-        raise AmbiguousLabelError(
-            f"Multiple SVS pages use NewSubfileType 1 in {info.path}: {indexes}"
-        )
-
-    description_candidates = tuple(
-        page
-        for page in associated
-        if is_colour_page(page) and _description_identifies_label(page.description)
-    )
-
-    if len(description_candidates) == 1:
-        return description_candidates[0]
-
-    if len(description_candidates) > 1:
-        indexes = ", ".join(str(page.index) for page in description_candidates)
-        raise AmbiguousLabelError(
-            f"Multiple description-labelled pages found in {info.path}: {indexes}"
-        )
-
-    colour_candidates = tuple(
-        page
-        for page in associated
-        if is_colour_page(page) and page.index != 1 and page.new_subfile_type != 9
-    )
-
-    if len(colour_candidates) == 1:
-        return colour_candidates[0]
-
-    if not colour_candidates:
-        raise LabelNotFoundError(f"No SVS label page found in {info.path}")
-
-    indexes = ", ".join(str(page.index) for page in colour_candidates)
-
-    raise AmbiguousLabelError(f"Multiple possible SVS label pages found in {info.path}: {indexes}")
-
-# %% ../nbs/00_core.ipynb #8b0e56fc
-def find_tiff_label_page(
-    info: SlideInfo,
-    relative_tolerance: float = 0.01,
-) -> PageInfo:
-    """
-    Detect a probable label page in a generic TIFF slide.
-
-    Detection first considers pages explicitly described as labels. If
-    none are found, the unique colour page outside the dominant image
-    pyramid is selected.
-
-    Parameters
-    ----------
-    info
-        TIFF slide metadata returned by `inspect_slide`.
-    relative_tolerance
-        Maximum relative difference used for pyramid grouping.
-
-    Returns
-    -------
-    PageInfo
-        Metadata for the detected label page.
-
-    Raises
-    ------
-    UnsupportedSlideError
-        If `info` does not describe a generic TIFF slide.
-    LabelNotFoundError
-        If no plausible colour label page is found.
-    AmbiguousLabelError
-        If multiple plausible colour pages are found.
-
-    See Also
-    --------
-    `find_associated_pages`
-    `is_colour_page`
-    `find_label_page`
-    """
-    if info.format is not SlideFormat.TIFF:
-        raise UnsupportedSlideError(f"Expected a TIFF file, received {info.format.value}")
-
-    associated = find_associated_pages(
-        info,
-        relative_tolerance,
-    )
-
-    description_candidates = tuple(
-        page
-        for page in associated
-        if is_colour_page(page) and _description_identifies_label(page.description)
-    )
-
-    if len(description_candidates) == 1:
-        return description_candidates[0]
-
-    if len(description_candidates) > 1:
-        indexes = ", ".join(str(page.index) for page in description_candidates)
-        raise AmbiguousLabelError(
-            f"Multiple description-labelled TIFF pages found in {info.path}: {indexes}"
-        )
+    if named:
+        return named
 
     colour_candidates = tuple(page for page in associated if is_colour_page(page))
 
     if len(colour_candidates) == 1:
-        return colour_candidates[0]
+        return colour_candidates
 
     if not colour_candidates:
         raise LabelNotFoundError(
-            f"No colour page outside the TIFF pyramid was found in {info.path}"
+            f"No label or macro page, and no colour page outside the pyramid, was found in {info.path}"
         )
 
     indexes = ", ".join(
@@ -1018,16 +940,16 @@ def find_tiff_label_page(
     )
 
     raise AmbiguousLabelError(
-        f"Multiple colour pages outside the TIFF pyramid were found in {info.path}: {indexes}"
+        f"Multiple unnamed colour pages outside the pyramid were found in {info.path}: {indexes}"
     )
 
 # %% ../nbs/00_core.ipynb #62eef57f
-def find_label_page(
+def find_label_pages(
     info: SlideInfo,
     relative_tolerance: float = 0.01,
-) -> PageInfo:
+) -> tuple[PageInfo, ...]:
     """
-    Detect the label or macro page using format-specific rules.
+    Detect every page that shows the slide label, using format-specific rules.
 
     Parameters
     ----------
@@ -1038,53 +960,34 @@ def find_label_page(
 
     Returns
     -------
-    PageInfo
-        Metadata for the detected label or macro page.
+    tuple of PageInfo
+        Metadata for the detected label and macro pages, in file order.
 
     Raises
     ------
-    UnsupportedSlideError
-        If no detector is available for the slide format.
     LabelNotFoundError
         If the format-specific detector finds no candidate.
     AmbiguousLabelError
-        If the format-specific detector finds multiple candidates.
+        If the format-specific detector cannot tell the candidates apart.
 
     See Also
     --------
     `find_ndpi_label_page`
-    `find_svs_label_page`
-    `find_tiff_label_page`
+    `find_tiff_label_pages`
     `label_detection_method`
     """
     if info.format is SlideFormat.NDPI:
-        return find_ndpi_label_page(
-            info,
-            relative_tolerance,
-        )
+        return (find_ndpi_label_page(info, relative_tolerance),)
 
-    if info.format is SlideFormat.SVS:
-        raise UnsupportedSlideError("SVS support is still unfinished and experimental")
-        # return find_svs_label_page(
-        #     info,
-        #     relative_tolerance,
-        # )
-
-    if info.format is SlideFormat.TIFF:
-        return find_tiff_label_page(
-            info,
-            relative_tolerance,
-        )
-
-    raise UnsupportedSlideError(f"Label detection is not implemented for {info.format.value}")
+    return find_tiff_label_pages(info, relative_tolerance)
 
 # %% ../nbs/00_core.ipynb #552affeb
-def describe_label_candidate(
+def describe_label_pages(
     path: str | Path,
     relative_tolerance: float = 0.01,
 ) -> str:
     """
-    Describe the label page selected for a slide.
+    Describe the pages selected for replacement in a slide.
 
     Parameters
     ----------
@@ -1096,39 +999,41 @@ def describe_label_candidate(
     Returns
     -------
     str
-        Human-readable description of the selected page.
+        Human-readable description of each selected page, one per line.
 
     See Also
     --------
     `inspect_slide`
-    `find_label_page`
+    `find_label_pages`
     `slide_report`
     """
     info = inspect_slide(path)
-    page = find_label_page(
-        info,
-        relative_tolerance,
-    )
 
-    return (
-        f"{info.path}: label/macro candidate is page "
+    return "\n".join(
+        f"{info.path}: label/macro page "
         f"{page.index}, {page.width} × {page.height}, "
         f"ratio={page.aspect_ratio:.3f}, "
         f"photometric={page.photometric}, "
+        f"compression={page.compression}, "
         f"samples={page.samples_per_pixel}, "
         f"segments={len(page.offsets)}, "
         f"encoded_bytes={sum(page.byte_counts)}"
+        for page in find_label_pages(info, relative_tolerance)
     )
 
 # %% ../nbs/00_core.ipynb #62fdb33d
+_REPLACEABLE_COMPRESSIONS = {"NONE", "LZW", "ADOBE_DEFLATE", "DEFLATE", "JPEG"}
+
+
 def validate_label_page_for_replacement(
     page: PageInfo,
 ) -> None:
     """
-    Validate that a label page supports in-place JPEG replacement.
+    Validate that a label page can be re-encoded in place.
 
-    The current replacement implementation requires a colour page stored
-    as a single JPEG or old-style JPEG segment.
+    The page must hold 8-bit RGB or greyscale pixels, or YCbCr pixels
+    compressed with JPEG, stored uncompressed or compressed with LZW,
+    Deflate or JPEG, in strips or tiles.
 
     Parameters
     ----------
@@ -1138,40 +1043,45 @@ def validate_label_page_for_replacement(
     Raises
     ------
     UnsupportedLabelEncodingError
-        If the page is not a single-segment colour JPEG image.
+        If the page's pixels or compression are not supported.
     UnsafeSegmentError
-        If the encoded segment has an invalid offset or length.
+        If the page's encoded segments have invalid offsets or lengths.
 
     See Also
     --------
     `prepare_replacement`
-    `create_blank_jpeg`
     """
-    if len(page.offsets) != 1 or len(page.byte_counts) != 1:
-        raise UnsupportedLabelEncodingError(
-            f"Label page {page.index} uses "
-            f"{len(page.offsets)} segments; "
-            "only single-segment label pages are currently supported"
-        )
+    compression = page.compression.upper()
+    photometric = page.photometric.upper()
 
-    if page.compression.upper() not in {
-        "JPEG",
-        "OJPEG",
-    }:
+    if compression not in _REPLACEABLE_COMPRESSIONS:
         raise UnsupportedLabelEncodingError(
             f"Label page {page.index} uses unsupported compression {page.compression}"
         )
 
-    if page.samples_per_pixel < 3:
-        raise UnsupportedLabelEncodingError(f"Label page {page.index} is not a colour image")
+    colour = page.samples_per_pixel == 3 and (
+        photometric == "RGB" or (photometric == "YCBCR" and compression == "JPEG")
+    )
+    grey = page.samples_per_pixel == 1 and photometric == "MINISBLACK"
 
-    offset = page.offsets[0]
-    byte_count = page.byte_counts[0]
-
-    if offset < 0 or byte_count <= 0:
-        raise UnsafeSegmentError(
-            f"Invalid segment for page {page.index}: offset={offset}, byte_count={byte_count}"
+    if not (colour or grey) or set(page.bits_per_sample) != {8}:
+        raise UnsupportedLabelEncodingError(
+            f"Label page {page.index} is a {page.photometric} {page.compression} image with "
+            f"{page.samples_per_pixel} samples of {page.bits_per_sample} bits; only 8-bit RGB, "
+            "greyscale and JPEG YCbCr pages are supported"
         )
+
+    if not page.offsets or len(page.offsets) != len(page.byte_counts):
+        raise UnsafeSegmentError(
+            f"Label page {page.index} has {len(page.offsets)} segment offsets and "
+            f"{len(page.byte_counts)} byte counts"
+        )
+
+    for offset, byte_count in zip(page.offsets, page.byte_counts):
+        if offset < 0 or byte_count <= 0:
+            raise UnsafeSegmentError(
+                f"Invalid segment for page {page.index}: offset={offset}, byte_count={byte_count}"
+            )
 
 # %% ../nbs/00_core.ipynb #aad84f4a
 def find_ndpi_map_page(
@@ -1293,7 +1203,7 @@ def prepare_scanned_area(
     info
         Slide metadata returned by `inspect_slide`.
     label_page
-        Label page returned by `find_label_page`.
+        Label page returned by `find_label_pages`.
     relative_tolerance
         Maximum relative difference used for aspect-ratio comparisons.
 
@@ -1332,174 +1242,158 @@ def prepare_scanned_area(
     return mask, content
 
 # %% ../nbs/00_core.ipynb #e7e5f3ad
-def encode_jpeg(
-    image: Image.Image,
-    maximum_bytes: int,
+_JPEG_QUALITIES = (95, 90, 85, 80, 75, 70, 60, 50)
+# Pillow's `subsampling` for each TIFF YCbCrSubsampling (4:4:4, 4:2:2 and 4:2:0)
+_PIL_SUBSAMPLING: dict[tuple[int, ...], int] = {(1, 1): 0, (2, 1): 1, (2, 2): 2}
+
+
+def _split_segments(
+    image: numpy.ndarray,
+    page: tifffile.TiffPage,
+) -> list[numpy.ndarray]:
+    """
+    Split an image into the segments of a TIFF page, in file order.
+
+    Strips hold `page.rowsperstrip` rows, the last one fewer. Tiles at the
+    right and bottom edges are padded with white to the full tile size.
+    """
+    height, width = image.shape[:2]
+
+    if not page.is_tiled:
+        rows = max(1, min(int(page.rowsperstrip), height))
+        return [image[top : top + rows] for top in range(0, height, rows)]
+
+    tile_height, tile_width = int(page.tilelength), int(page.tilewidth)
+    tiles = []
+    for top in range(0, height, tile_height):
+        for left in range(0, width, tile_width):
+            tile = numpy.full((tile_height, tile_width, *image.shape[2:]), 255, numpy.uint8)
+            part = image[top : top + tile_height, left : left + tile_width]
+            tile[: part.shape[0], : part.shape[1]] = part
+            tiles.append(tile)
+
+    return tiles
+
+
+def _encode_segment(
+    segment: numpy.ndarray,
+    page: tifffile.TiffPage,
+    quality: int,
 ) -> bytes:
     """
-    Encode an RGB image as a JPEG within a fixed byte allocation.
+    Encode one segment as `page` stores its segments.
 
-    Qualities from 95 down to 50 are tried in turn, and the first encoding
-    that fits is returned.
-
-    Parameters
-    ----------
-    image
-        RGB image to encode.
-    maximum_bytes
-        Maximum permitted size of the encoded JPEG.
-
-    Returns
-    -------
-    bytes
-        Encoded JPEG data no larger than `maximum_bytes`.
-
-    Raises
-    ------
-    ReplacementImageError
-        If no valid JPEG can be encoded within the available allocation.
-
-    See Also
-    --------
-    `create_blank_jpeg`
-    `prepare_replacement`
+    JPEG segments use the page's colour space: RGB components without
+    subsampling for RGB pages, as libtiff requires, and the page's chroma
+    subsampling for YCbCr pages. Other segments use the page's predictor
+    and compression.
     """
-    for quality in (95, 90, 85, 80, 75, 70, 60, 50):
+    if page.compression == tifffile.COMPRESSION.JPEG:
+        if page.photometric == tifffile.PHOTOMETRIC.YCBCR:
+            options: dict = {"subsampling": _PIL_SUBSAMPLING[tuple(page.subsampling or (2, 2))]}
+        elif page.photometric == tifffile.PHOTOMETRIC.RGB:
+            options = {"subsampling": 0, "keep_rgb": True}
+        else:
+            options = {}
         buffer = BytesIO()
+        Image.fromarray(segment).save(buffer, format="JPEG", quality=quality, optimize=True, **options)
+        return buffer.getvalue()
 
-        image.save(
-            buffer,
-            format="JPEG",
-            quality=quality,
-            subsampling=2,
-            optimize=True,
-        )
+    if page.predictor > 1:
+        segment = tifffile.TIFF.PREDICTORS[page.predictor](segment, axis=1)
 
-        encoded = buffer.getvalue()
+    if page.compression == tifffile.COMPRESSION.NONE:
+        return segment.tobytes()
 
-        if len(encoded) <= maximum_bytes:
-            with Image.open(BytesIO(encoded)) as check:
-                check.load()
-
-                if check.size != image.size:
-                    raise ReplacementImageError(
-                        "Replacement image dimensions changed during encoding"
-                    )
-
-            return encoded
-
-    width, height = image.size
-    raise ReplacementImageError(
-        f"Could not encode a {width} × {height} JPEG within the available {maximum_bytes} bytes"
-    )
-
-
-def create_blank_jpeg(
-    width: int,
-    height: int,
-    maximum_bytes: int,
-    colour: tuple[int, int, int] = (255, 255, 255),
-) -> bytes:
-    """
-    Encode a blank RGB JPEG within a fixed byte allocation.
-
-    Parameters
-    ----------
-    width
-        Image width in pixels.
-    height
-        Image height in pixels.
-    maximum_bytes
-        Maximum permitted size of the encoded JPEG.
-    colour
-        RGB colour used to fill the replacement image.
-
-    Returns
-    -------
-    bytes
-        Encoded JPEG data no larger than `maximum_bytes`.
-
-    Raises
-    ------
-    ReplacementImageError
-        If no valid JPEG can be encoded within the available allocation.
-
-    See Also
-    --------
-    `encode_jpeg`
-    `prepare_replacement`
-    `ImageReplacement`
-    """
-    image = Image.new(
-        mode="RGB",
-        size=(width, height),
-        color=colour,
-    )
-
-    return encode_jpeg(image, maximum_bytes)
+    return bytes(tifffile.TIFF.COMPRESSORS[page.compression](numpy.ascontiguousarray(segment)))
 
 # %% ../nbs/00_core.ipynb #96b8486e
 def prepare_replacement(
+    path: str | Path,
     page: PageInfo,
     content: numpy.ndarray | None = None,
 ) -> ImageReplacement:
     """
-    Prepare an encoded replacement for a label page.
+    Re-encode a label page, segment by segment, within its segments' bytes.
+
+    Each strip or tile is encoded as the page stores it (see
+    `validate_label_page_for_replacement`), so that TIFF readers decode it
+    as they decoded the original. For JPEG pages, qualities from 95 down to
+    50 are tried in turn until every segment fits; other compressions of a
+    white image take no more space than the original.
 
     Parameters
     ----------
+    path
+        Path to the slide.
     page
-        Detected label page returned by `find_label_page`.
+        Page returned by `find_label_pages`.
     content
-        RGB `uint8` image of the page's size to encode, such as the one
+        `uint8` image of the page's shape to encode, such as the one
         returned by `prepare_scanned_area`. If omitted, the page is
-        replaced with a blank white image.
+        replaced with a white image.
 
     Returns
     -------
     ImageReplacement
-        Encoded image and its target storage location.
+        Encoded segments and their storage locations.
 
     Raises
     ------
     UnsupportedLabelEncodingError
-        If the page encoding is not supported.
+        If the page's encoding or storage layout is not supported.
     UnsafeSegmentError
-        If the page segment has an invalid location or length.
+        If the page's segments have invalid locations or lengths.
     ReplacementImageError
-        If `content` does not match the page or a suitable replacement
-        image cannot be encoded.
+        If `content` does not match the page or the segments cannot be
+        encoded within their allocations.
 
     See Also
     --------
     `validate_label_page_for_replacement`
-    `create_blank_jpeg`
-    `encode_jpeg`
     `apply_replacement`
     """
     validate_label_page_for_replacement(page)
 
-    allocated_bytes = page.byte_counts[0]
-
+    shape = (page.height, page.width, 3) if page.samples_per_pixel == 3 else (page.height, page.width)
     if content is None:
-        encoded_image = create_blank_jpeg(
-            width=page.width,
-            height=page.height,
-            maximum_bytes=allocated_bytes,
+        content = numpy.full(shape, 255, numpy.uint8)
+    elif content.shape != shape or content.dtype != numpy.uint8:
+        raise ReplacementImageError(
+            f"Replacement content of shape {content.shape} and type {content.dtype} "
+            f"does not match the {page.width} × {page.height} page"
         )
-    else:
-        if content.shape != (page.height, page.width, 3) or content.dtype != numpy.uint8:
-            raise ReplacementImageError(
-                f"Replacement content of shape {content.shape} and type {content.dtype} "
-                f"does not match a {page.width} × {page.height} RGB page"
-            )
-        encoded_image = encode_jpeg(Image.fromarray(content), allocated_bytes)
 
-    return ImageReplacement(
-        page_index=page.index,
-        offset=page.offsets[0],
-        allocated_bytes=allocated_bytes,
-        encoded_image=encoded_image,
+    with tifffile.TiffFile(path) as slide:
+        tiff_page = cast(tifffile.TiffPage, slide.pages[page.index])
+        segments = _split_segments(content, tiff_page)
+        contiguous = page.samples_per_pixel == 1 or tiff_page.planarconfig == tifffile.PLANARCONFIG.CONTIG
+        subsampling = (
+            tiff_page.photometric != tifffile.PHOTOMETRIC.YCBCR
+            or tuple(tiff_page.subsampling or (2, 2)) in _PIL_SUBSAMPLING
+        )
+        if not (contiguous and subsampling) or len(segments) != len(page.offsets):
+            raise UnsupportedLabelEncodingError(
+                f"Label page {page.index} uses a storage layout that cannot be re-encoded: planar "
+                f"configuration {tifffile.PLANARCONFIG(tiff_page.planarconfig).name}, YCbCr subsampling {tiff_page.subsampling}, "
+                f"{len(page.offsets)} segments"
+            )
+
+        qualities = _JPEG_QUALITIES if tiff_page.compression == tifffile.COMPRESSION.JPEG else (0,)
+        for quality in qualities:
+            encoded = tuple(_encode_segment(segment, tiff_page, quality) for segment in segments)
+            if all(len(data) <= allocated for data, allocated in zip(encoded, page.byte_counts)):
+                return ImageReplacement(
+                    page_index=page.index,
+                    compression=page.compression,
+                    offsets=page.offsets,
+                    allocated_bytes=page.byte_counts,
+                    segments=encoded,
+                )
+
+    raise ReplacementImageError(
+        f"Could not encode page {page.index} within the {sum(page.byte_counts)} bytes "
+        f"of its {len(page.offsets)} segments"
     )
 
 # %% ../nbs/00_core.ipynb #e318bf4b
@@ -1520,11 +1414,13 @@ def validate_replacement(
     Raises
     ------
     UnsafeSegmentError
-        If the target segment lies outside the slide file.
+        If a target segment lies outside the slide file.
     ReplacementImageError
-        If the replacement exceeds the available allocation.
+        If the segments do not match their allocations, or one exceeds its
+        allocation.
     UnsupportedLabelEncodingError
-        If the target segment does not begin with a JPEG signature.
+        If a target segment of a JPEG page does not begin with a JPEG
+        signature.
 
     See Also
     --------
@@ -1534,27 +1430,32 @@ def validate_replacement(
     path = Path(path)
     file_size = path.stat().st_size
 
-    segment_end = replacement.offset + replacement.allocated_bytes
+    if not len(replacement.offsets) == len(replacement.allocated_bytes) == len(replacement.segments):
+        raise ReplacementImageError("Replacement segments do not match their allocations")
 
-    if replacement.offset < 0:
-        raise UnsafeSegmentError(f"Negative segment offset: {replacement.offset}")
+    for offset, allocated, segment in zip(replacement.offsets, replacement.allocated_bytes, replacement.segments):
+        if offset < 0:
+            raise UnsafeSegmentError(f"Negative segment offset: {offset}")
 
-    if segment_end > file_size:
-        raise UnsafeSegmentError(
-            f"Label segment {replacement.offset}:{segment_end} extends beyond file size {file_size}"
-        )
+        if offset + allocated > file_size:
+            raise UnsafeSegmentError(
+                f"Label segment {offset}:{offset + allocated} extends beyond file size {file_size}"
+            )
 
-    if len(replacement.encoded_image) > replacement.allocated_bytes:
-        raise ReplacementImageError("Replacement image exceeds the allocated segment")
+        if len(segment) > allocated:
+            raise ReplacementImageError("Replacement segment exceeds its allocation")
+
+    if replacement.compression.upper() != "JPEG":
+        return
 
     with path.open("rb") as stream:
-        stream.seek(replacement.offset)
-        signature = stream.read(2)
-
-    if signature != b"\xff\xd8":
-        raise UnsupportedLabelEncodingError(
-            f"Expected JPEG data at offset {replacement.offset}, found {signature!r}"
-        )
+        for offset in replacement.offsets:
+            stream.seek(offset)
+            signature = stream.read(2)
+            if signature != b"\xff\xd8":
+                raise UnsupportedLabelEncodingError(
+                    f"Expected JPEG data at offset {offset}, found {signature!r}"
+                )
 
 # %% ../nbs/00_core.ipynb #2abbb7f8
 def _write_zeros(
@@ -1591,10 +1492,10 @@ def apply_replacement(
     replacement: ImageReplacement,
 ) -> None:
     """
-    Overwrite a label segment with an encoded replacement image.
+    Overwrite a page's segments with their encoded replacements.
 
-    Remaining bytes in the original allocation are overwritten with
-    zeros after the replacement JPEG.
+    The bytes of each original segment left after its replacement are
+    overwritten with zeros.
 
     Parameters
     ----------
@@ -1606,11 +1507,11 @@ def apply_replacement(
     Raises
     ------
     UnsafeSegmentError
-        If the target segment lies outside the slide file.
+        If a target segment lies outside the slide file.
     ReplacementImageError
-        If the replacement exceeds the available allocation.
+        If a replacement segment exceeds its allocation.
     UnsupportedLabelEncodingError
-        If the target segment does not contain JPEG data.
+        If a target segment of a JPEG page does not contain JPEG data.
 
     See Also
     --------
@@ -1621,12 +1522,11 @@ def apply_replacement(
     path = Path(path)
     validate_replacement(path, replacement)
 
-    padding = replacement.allocated_bytes - len(replacement.encoded_image)
-
     with path.open("r+b") as stream:
-        stream.seek(replacement.offset)
-        stream.write(replacement.encoded_image)
-        _write_zeros(stream, padding)
+        for offset, allocated, segment in zip(replacement.offsets, replacement.allocated_bytes, replacement.segments):
+            stream.seek(offset)
+            stream.write(segment)
+            _write_zeros(stream, allocated - len(segment))
         stream.flush()
 
 # %% ../nbs/00_core.ipynb #b29101e9
@@ -1926,7 +1826,7 @@ def label_detection_method(
     info
         Metadata for the inspected slide.
     page
-        Label page selected by `find_label_page`.
+        Page selected by `find_label_pages`.
 
     Returns
     -------
@@ -1935,22 +1835,19 @@ def label_detection_method(
 
     See Also
     --------
-    `find_label_page`
+    `find_label_pages`
     `AnonymizationResult`
     """
-    if info.format is SlideFormat.SVS and page.new_subfile_type == 1:
-        return "svs-new-subfile-type"
-
-    if _description_identifies_label(page.description):
-        return "image-description"
-
     if info.format is SlideFormat.NDPI:
         return "ndpi-aspect-ratio-and-colour"
 
-    if info.format is SlideFormat.SVS:
-        return "svs-associated-colour-page"
+    if _associated_name(page.name):
+        return "ome-image-name"
 
-    return "tiff-unique-colour-outlier"
+    if _associated_name(page.description):
+        return "image-description"
+
+    return "unique-colour-outlier"
 
 # %% ../nbs/00_core.ipynb #0b60a46a
 def remove_label(
@@ -1963,12 +1860,13 @@ def remove_label(
     keep_scanned_area: bool = True,
 ) -> AnonymizationResult:
     """
-    Remove the label image and identifying metadata from a slide.
+    Remove the label images and identifying metadata from a slide.
 
-    The detected label page is replaced in place: by the part of it that
-    the scanner imaged, on a white background, when the slide maps its
-    scanned area (NDPI), and by a blank image otherwise. Identifying text
-    tags, such as the decoded barcode, are cleared.
+    Every page that shows the label (see `find_label_pages`) is replaced in
+    place: by the part of it that the scanner imaged, on a white background,
+    when the slide maps its scanned area (NDPI), and by a blank image
+    otherwise. Identifying text tags, such as the decoded barcode, are
+    cleared.
 
     Copy mode preserves the source slide and writes an anonymised copy.
     In-place mode modifies the source slide directly.
@@ -1987,8 +1885,8 @@ def remove_label(
     relative_tolerance
         Maximum relative difference used for aspect-ratio grouping.
     keep_scanned_area
-        Whether to keep the scanned area of the label page when the slide
-        maps it. If `False`, the page is always blanked.
+        Whether to keep the scanned area of the macro when the slide maps
+        it. If `False`, the pages are always blanked.
 
     Returns
     -------
@@ -2002,9 +1900,9 @@ def remove_label(
     LabelNotFoundError
         If no label page can be detected.
     AmbiguousLabelError
-        If multiple plausible label pages are detected.
+        If the label pages cannot be told apart from other pages.
     UnsupportedLabelEncodingError
-        If the detected page cannot be replaced safely.
+        If a detected page cannot be replaced safely.
     OutputExistsError
         If the destination already exists and `overwrite` is `False`.
     ReplacementImageError
@@ -2015,7 +1913,7 @@ def remove_label(
     See Also
     --------
     `inspect_slide`
-    `find_label_page`
+    `find_label_pages`
     `prepare_scanned_area`
     `prepare_replacement`
     `find_identifying_tags`
@@ -2025,19 +1923,23 @@ def remove_label(
     mode = OperationMode(mode)
 
     info = inspect_slide(source)
-    label_page = find_label_page(
+    label_pages = find_label_pages(
         info,
         relative_tolerance,
     )
-    validate_label_page_for_replacement(label_page)
 
-    scanned = (
-        prepare_scanned_area(source, info, label_page, relative_tolerance)
-        if keep_scanned_area
-        else None
-    )
-    keep, content = (None, None) if scanned is None else scanned
-    replacement = prepare_replacement(label_page, content)
+    replacements = []
+    keeps = []
+    for page in label_pages:
+        validate_label_page_for_replacement(page)
+        scanned = (
+            prepare_scanned_area(source, info, page, relative_tolerance)
+            if keep_scanned_area
+            else None
+        )
+        keep, content = (None, None) if scanned is None else scanned
+        replacements.append(prepare_replacement(source, page, content))
+        keeps.append(keep)
     redactions = find_identifying_tags(source)
 
     destination = prepare_output_path(
@@ -2054,24 +1956,26 @@ def remove_label(
             shutil.copy2(source, destination)
             output_created = True
 
-        apply_replacement(
-            destination,
-            replacement,
-        )
+        for replacement in replacements:
+            apply_replacement(
+                destination,
+                replacement,
+            )
         redact_tags(
             destination,
             redactions,
         )
 
-        validate_processed_slide(
-            destination,
-            label_page.index,
-        )
-        validate_blank_page(
-            destination,
-            label_page.index,
-            keep=keep,
-        )
+        for page, keep in zip(label_pages, keeps):
+            validate_processed_slide(
+                destination,
+                page.index,
+            )
+            validate_blank_page(
+                destination,
+                page.index,
+                keep=keep,
+            )
         if remaining := find_identifying_tags(destination):
             raise MetadataRedactionError(
                 "Identifying metadata remains after redaction: "
@@ -2088,13 +1992,13 @@ def remove_label(
         output_path=destination,
         format=info.format,
         mode=mode,
-        label_page=label_page.index,
+        label_pages=tuple(page.index for page in label_pages),
         detection_method=label_detection_method(
             info,
-            label_page,
+            label_pages[0],
         ),
-        original_bytes=replacement.allocated_bytes,
-        replacement_bytes=len(replacement.encoded_image),
-        label_content="blank" if keep is None else "scanned-area",
+        original_bytes=sum(sum(replacement.allocated_bytes) for replacement in replacements),
+        replacement_bytes=sum(len(segment) for replacement in replacements for segment in replacement.segments),
+        label_content="blank" if all(keep is None for keep in keeps) else "scanned-area",
         redacted_tags=tuple(sorted({redaction.name for redaction in redactions})),
     )

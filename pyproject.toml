@@ -12,7 +12,7 @@ license = "Apache-2.0"
 authors = [{name = "Ferran Cardoso Rodriguez", email = "ferran.cardoso@icr.ac.uk"}]
 keywords = [
     "anonymisation", "de-identification", "digital-pathology", "histopathology",
-    "whole-slide-image", "wsi", "svs", "ndpi", "tiff",
+    "whole-slide-image", "wsi", "svs", "ndpi", "tiff", "ome-tiff",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
