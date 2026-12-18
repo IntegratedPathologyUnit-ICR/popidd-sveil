@@ -101,6 +101,60 @@ jobs:
           path: coverage.xml
           retention-days: 7
 
+  package:
+    # Builds the sdist and wheel and checks them. Release publishes the files built here, in its own call of this
+    # workflow, so what is checked is exactly what goes to PyPI.
+    name: Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        uses: ./.github/actions/package-version
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Point the README's relative links at this commit
+        # PyPI shows README.md as the project page but cannot resolve relative paths, such as the images that
+        # nbdev-readme saves in index_files/. Only the copy that goes into the package changes, not the repository.
+        run: |
+          python3 - <<'EOF'
+          import os, pathlib, re
+
+          readme = pathlib.Path("README.md")
+          repo, sha = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"]
+
+          def absolute(match):
+              bang, text, target = match.groups()
+              if re.match(r"[a-z][a-z0-9+.-]*:|#|/", target, re.IGNORECASE):  # URLs, anchors, site paths
+                  return match.group(0)
+              if not pathlib.Path(target.split("#")[0]).exists():
+                  raise SystemExit(f"README.md links to {target}, which is not in the repository")
+              base = f"https://raw.githubusercontent.com/{repo}/{sha}" if bang else f"https://github.com/{repo}/blob/{sha}"
+              print(f"{target} -> {base}/{target}")
+              return f"{bang}[{text}]({base}/{target})"
+
+          readme.write_text(re.sub(r"(!?)\[([^\]]*)\]\(([^)\s]+)\)", absolute, readme.read_text()))
+          EOF
+      - run: uv build
+      - name: Install the wheel in a clean environment and check its version
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          MODULE: ${{ steps.version.outputs.module }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          uv run --isolated --no-project --with dist/*.whl python - <<'EOF'
+          import importlib, importlib.metadata, os
+          module = importlib.import_module(os.environ["MODULE"])
+          installed = importlib.metadata.version(os.environ["NAME"])
+          assert module.__version__ == installed == os.environ["VERSION"], (module.__version__, installed)
+          print(f"{os.environ['NAME']} {installed} imports from {module.__file__}")
+          EOF
+      - name: Check the metadata renders on PyPI
+        run: uvx twine check --strict dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
   release-preview:
     # Says on the pull request whether merging it will publish a new version.
     name: Release preview
@@ -124,7 +178,7 @@ jobs:
             message="$TAG is new, but releases are off (repository variable PYPI_RELEASES is not 'true'), so merging publishes nothing."
             echo "::notice title=Releases off::$message"
           else
-            message="Merging publishes $NAME $VERSION to PyPI and tags $TAG, once tests pass on main."
+            message="Merging publishes $NAME $VERSION to PyPI and tags $TAG, once CI passes on main."
             echo "::notice title=Release $TAG::$message"
           fi
           echo "$message" >> "$GITHUB_STEP_SUMMARY"
