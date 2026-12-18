@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "POPIDD's Sveil: a tool for anonymising histopathology slides"
+abstract: >-
+  Sveil (slide veil) removes the photographs of the slide label, which can carry patient identifiers, from TIFF-based
+  whole slide images (Hamamatsu NDPI, Aperio SVS, OME-TIFF and generic TIFF), overwriting them in place.
+authors:
+  - family-names: Cardoso Rodriguez
+    given-names: Ferran
+    affiliation: "The Institute of Cancer Research"
+    orcid: "https://orcid.org/0000-0002-1376-1242"
+repository-code: "https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil"
+url: "https://integratedpathologyunit-icr.github.io/popidd-sveil/"
+license: Apache-2.0
+keywords:
+  - anonymisation
+  - de-identification
+  - digital pathology
+  - histopathology
+  - whole slide image
+# Concept DOI ("Cite all versions"): always resolves to the latest version on Zenodo
+doi: 10.5281/zenodo.25385742
