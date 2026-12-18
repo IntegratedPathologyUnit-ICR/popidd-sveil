@@ -134,18 +134,34 @@ jobs:
           readme.write_text(re.sub(r"(!?)\[([^\]]*)\]\(([^)\s]+)\)", absolute, readme.read_text()))
           EOF
       - run: uv build
-      - name: Install the wheel in a clean environment and check its version
+      - name: Install the wheel in a clean environment, import all its modules and check its version
         env:
           NAME: ${{ steps.version.outputs.name }}
           MODULE: ${{ steps.version.outputs.module }}
           VERSION: ${{ steps.version.outputs.version }}
+        # -P: don't put the working directory on sys.path, or the package would be imported from the source tree.
         run: |
-          uv run --isolated --no-project --with dist/*.whl python - <<'EOF'
-          import importlib, importlib.metadata, os
-          module = importlib.import_module(os.environ["MODULE"])
-          installed = importlib.metadata.version(os.environ["NAME"])
+          uv run --isolated --no-project --with dist/*.whl python -P - <<'EOF'
+          import importlib, importlib.metadata, os, pathlib
+
+          name, package = os.environ["NAME"], os.environ["MODULE"]
+          module = importlib.import_module(package)
+          path = pathlib.Path(module.__file__).resolve()
+          assert not path.is_relative_to(pathlib.Path.cwd()), f"{package} was imported from the source tree: {path}"
+          installed = importlib.metadata.version(name)
           assert module.__version__ == installed == os.environ["VERSION"], (module.__version__, installed)
-          print(f"{os.environ['NAME']} {installed} imports from {module.__file__}")
+          modules = sorted(
+              ".".join(file.with_suffix("").parts).removesuffix(".__init__")
+              for file in importlib.metadata.files(name) or []
+              if file.suffix == ".py" and file.parts[0] == package
+          )
+          in_source = sorted(
+              ".".join(file.with_suffix("").parts).removesuffix(".__init__") for file in pathlib.Path(package).rglob("*.py")
+          )
+          assert modules == in_source, f"Modules missing from the wheel: {sorted(set(in_source) - set(modules))}"
+          for submodule in modules:
+              importlib.import_module(submodule)
+          print(f"{name} {installed} imports from {path.parent}: {', '.join(modules)}")
           EOF
       - name: Check the metadata renders on PyPI
         run: uvx twine check --strict dist/*
