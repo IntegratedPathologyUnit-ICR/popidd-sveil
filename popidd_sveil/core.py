@@ -6,14 +6,15 @@ Docs: https://integratedpathologyunit-icr.github.io/popidd-sveil/core.md"""
 
 # %% auto #0
 __all__ = ['SveilError', 'UnsupportedSlideError', 'LabelNotFoundError', 'AmbiguousLabelError', 'UnsafeSegmentError',
-           'OutputExistsError', 'UnsupportedLabelEncodingError', 'ReplacementImageError', 'OperationMode',
-           'SlideFormat', 'PageInfo', 'SlideInfo', 'LabelLocation', 'AnonymizationResult', 'ImageReplacement',
-           'inspect_slide', 'slide_report', 'aspect_ratios_match', 'group_pages_by_aspect_ratio', 'find_pyramid_pages',
-           'find_associated_pages', 'is_colour_page', 'find_ndpi_label_page', 'find_svs_label_page',
-           'find_tiff_label_page', 'find_label_page', 'describe_label_candidate', 'validate_label_page_for_replacement',
-           'create_blank_jpeg', 'prepare_replacement', 'validate_replacement', 'apply_replacement',
-           'default_output_path', 'prepare_output_path', 'validate_processed_slide', 'validate_blank_page',
-           'label_detection_method', 'remove_label']
+           'OutputExistsError', 'UnsupportedLabelEncodingError', 'MetadataRedactionError', 'ReplacementImageError',
+           'OperationMode', 'SlideFormat', 'PageInfo', 'SlideInfo', 'LabelLocation', 'AnonymizationResult',
+           'ImageReplacement', 'TagRedaction', 'inspect_slide', 'slide_report', 'aspect_ratios_match',
+           'group_pages_by_aspect_ratio', 'find_pyramid_pages', 'find_associated_pages', 'is_colour_page',
+           'find_ndpi_label_page', 'find_svs_label_page', 'find_tiff_label_page', 'find_label_page',
+           'describe_label_candidate', 'validate_label_page_for_replacement', 'find_ndpi_map_page', 'scanned_area_mask',
+           'prepare_scanned_area', 'encode_jpeg', 'create_blank_jpeg', 'prepare_replacement', 'validate_replacement',
+           'apply_replacement', 'find_identifying_tags', 'redact_tags', 'default_output_path', 'prepare_output_path',
+           'validate_processed_slide', 'validate_blank_page', 'label_detection_method', 'remove_label']
 
 # %% ../nbs/00_core.ipynb #da4d26dd
 import shutil
@@ -24,8 +25,9 @@ from io import BytesIO
 from pathlib import Path
 from typing import cast
 
+import numpy
 import tifffile
-from PIL import Image
+from PIL import Image, ImageFilter
 
 # %% ../nbs/00_core.ipynb #e8748cf4
 class SveilError(Exception):
@@ -54,6 +56,10 @@ class OutputExistsError(SveilError):
 
 class UnsupportedLabelEncodingError(SveilError):
     """Raised when a label page uses an unsupported storage layout."""
+
+
+class MetadataRedactionError(SveilError):
+    """Raised when identifying metadata cannot be redacted safely."""
 
 
 class ReplacementImageError(SveilError):
@@ -247,6 +253,13 @@ class AnonymizationResult:
         Number of bytes allocated to the original encoded image.
     replacement_bytes
         Number of bytes used by the encoded replacement image.
+    label_content
+        What the replaced page shows: ``"scanned-area"`` when the area the
+        scanner imaged was kept (see `prepare_scanned_area`), otherwise
+        ``"blank"``.
+    redacted_tags
+        Names of the identifying metadata tags that were cleared (see
+        `find_identifying_tags`).
 
     See Also
     --------
@@ -263,6 +276,8 @@ class AnonymizationResult:
     detection_method: str
     original_bytes: int
     replacement_bytes: int
+    label_content: str = "blank"
+    redacted_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -291,6 +306,34 @@ class ImageReplacement:
     offset: int
     allocated_bytes: int
     encoded_image: bytes
+
+
+@dataclass(frozen=True)
+class TagRedaction:
+    """
+    Locate the value of an identifying metadata tag within a slide file.
+
+    Attributes
+    ----------
+    tag
+        Numeric TIFF tag code.
+    name
+        Human-readable name of the tag.
+    offset
+        File offset at which the tag value begins.
+    byte_count
+        Number of bytes occupied by the tag value.
+
+    See Also
+    --------
+    `find_identifying_tags`
+    `redact_tags`
+    """
+
+    tag: int
+    name: str
+    offset: int
+    byte_count: int
 
 # %% ../nbs/00_core.ipynb #6863da67
 _SUPPORTED_SUFFIXES = {".svs", ".ndpi", ".tif", ".tiff"}
@@ -1130,7 +1173,227 @@ def validate_label_page_for_replacement(
             f"Invalid segment for page {page.index}: offset={offset}, byte_count={byte_count}"
         )
 
+# %% ../nbs/00_core.ipynb #aad84f4a
+def find_ndpi_map_page(
+    info: SlideInfo,
+    relative_tolerance: float = 0.01,
+) -> PageInfo | None:
+    """
+    Find the NDPI page that maps the scanned area of the slide.
+
+    NDPI scanners tag this page with a magnification of -2, and the macro
+    photograph with -1.
+
+    Parameters
+    ----------
+    info
+        Slide metadata returned by `inspect_slide`.
+    relative_tolerance
+        Maximum relative difference used for pyramid grouping.
+
+    Returns
+    -------
+    PageInfo or None
+        The single-channel map page outside the pyramid, or `None` if the
+        slide is not NDPI or has no single such page.
+
+    See Also
+    --------
+    `scanned_area_mask`
+    `prepare_scanned_area`
+    """
+    if info.format is not SlideFormat.NDPI:
+        return None
+
+    maps = [
+        page
+        for page in find_associated_pages(info, relative_tolerance)
+        if page.magnification == -2.0 and page.samples_per_pixel == 1
+    ]
+
+    return maps[0] if len(maps) == 1 else None
+
+# %% ../nbs/00_core.ipynb #2db445e8
+def scanned_area_mask(
+    map_image: numpy.ndarray,
+    label_page: PageInfo,
+    relative_tolerance: float = 0.01,
+    maximum_fraction: float = 0.5,
+) -> numpy.ndarray | None:
+    """
+    Scale a scanned-area map to the size of the label page.
+
+    Parameters
+    ----------
+    map_image
+        Decoded map page, as found by `find_ndpi_map_page`.
+    label_page
+        Label page that the mask will be applied to.
+    relative_tolerance
+        Maximum relative difference between the aspect ratios of the map
+        and the label page.
+    maximum_fraction
+        Largest fraction of the image that the scanned area may cover.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Boolean mask of shape ``(height, width)`` of the label page, `True`
+        inside the scanned area; `None` unless the map is a two-valued
+        image with the label page's aspect ratio whose scanned area covers
+        more than nothing and at most `maximum_fraction` of it.
+
+    See Also
+    --------
+    `find_ndpi_map_page`
+    `prepare_scanned_area`
+    """
+    image = numpy.asarray(map_image)
+    if image.ndim == 3 and image.shape[-1] == 1:
+        image = image[..., 0]
+
+    if image.ndim != 2 or image.size == 0:
+        return None
+
+    if not aspect_ratios_match(
+        image.shape[1] / image.shape[0],
+        label_page.aspect_ratio,
+        relative_tolerance,
+    ):
+        return None
+
+    if numpy.unique(image).size > 2:
+        return None
+
+    mask = image > 0
+    if not 0 < mask.mean() <= maximum_fraction:
+        return None
+
+    resized = Image.fromarray(mask.astype(numpy.uint8) * 255).resize(
+        (label_page.width, label_page.height),
+        Image.Resampling.NEAREST,
+    )
+
+    return numpy.asarray(resized) > 0
+
+# %% ../nbs/00_core.ipynb #c36a4f91
+def prepare_scanned_area(
+    path: str | Path,
+    info: SlideInfo,
+    label_page: PageInfo,
+    relative_tolerance: float = 0.01,
+) -> tuple[numpy.ndarray, numpy.ndarray] | None:
+    """
+    Keep the scanned area of a label page and whiten the rest.
+
+    Parameters
+    ----------
+    path
+        Path to the slide.
+    info
+        Slide metadata returned by `inspect_slide`.
+    label_page
+        Label page returned by `find_label_page`.
+    relative_tolerance
+        Maximum relative difference used for aspect-ratio comparisons.
+
+    Returns
+    -------
+    tuple of numpy.ndarray, or None
+        The scanned-area mask from `scanned_area_mask` and the RGB `uint8`
+        image to encode in place of the label page; `None` if the slide
+        has no usable map, in which case the page should be blanked.
+
+    See Also
+    --------
+    `find_ndpi_map_page`
+    `scanned_area_mask`
+    `prepare_replacement`
+    """
+    map_page = find_ndpi_map_page(info, relative_tolerance)
+    if map_page is None:
+        return None
+
+    with tifffile.TiffFile(path) as slide:
+        mask = scanned_area_mask(
+            slide.pages[map_page.index].asarray(),
+            label_page,
+            relative_tolerance,
+        )
+        if mask is None:
+            return None
+        pixels = slide.pages[label_page.index].asarray()
+
+    if pixels.ndim != 3 or pixels.shape[:2] != mask.shape or pixels.shape[2] < 3:
+        return None
+
+    content = numpy.where(mask[..., None], pixels[..., :3], 255).astype(numpy.uint8)
+
+    return mask, content
+
 # %% ../nbs/00_core.ipynb #e7e5f3ad
+def encode_jpeg(
+    image: Image.Image,
+    maximum_bytes: int,
+) -> bytes:
+    """
+    Encode an RGB image as a JPEG within a fixed byte allocation.
+
+    Qualities from 95 down to 50 are tried in turn, and the first encoding
+    that fits is returned.
+
+    Parameters
+    ----------
+    image
+        RGB image to encode.
+    maximum_bytes
+        Maximum permitted size of the encoded JPEG.
+
+    Returns
+    -------
+    bytes
+        Encoded JPEG data no larger than `maximum_bytes`.
+
+    Raises
+    ------
+    ReplacementImageError
+        If no valid JPEG can be encoded within the available allocation.
+
+    See Also
+    --------
+    `create_blank_jpeg`
+    `prepare_replacement`
+    """
+    for quality in (95, 90, 85, 80, 75, 70, 60, 50):
+        buffer = BytesIO()
+
+        image.save(
+            buffer,
+            format="JPEG",
+            quality=quality,
+            subsampling=2,
+            optimize=True,
+        )
+
+        encoded = buffer.getvalue()
+
+        if len(encoded) <= maximum_bytes:
+            with Image.open(BytesIO(encoded)) as check:
+                check.load()
+
+                if check.size != image.size:
+                    raise ReplacementImageError(
+                        "Replacement image dimensions changed during encoding"
+                    )
+
+            return encoded
+
+    width, height = image.size
+    raise ReplacementImageError(
+        f"Could not encode a {width} × {height} JPEG within the available {maximum_bytes} bytes"
+    )
+
+
 def create_blank_jpeg(
     width: int,
     height: int,
@@ -1163,6 +1426,7 @@ def create_blank_jpeg(
 
     See Also
     --------
+    `encode_jpeg`
     `prepare_replacement`
     `ImageReplacement`
     """
@@ -1172,51 +1436,29 @@ def create_blank_jpeg(
         color=colour,
     )
 
-    for quality in (95, 90, 85, 80, 75, 70, 60, 50):
-        buffer = BytesIO()
-
-        image.save(
-            buffer,
-            format="JPEG",
-            quality=quality,
-            subsampling=2,
-            optimize=True,
-        )
-
-        encoded = buffer.getvalue()
-
-        if len(encoded) <= maximum_bytes:
-            with Image.open(BytesIO(encoded)) as check:
-                check.load()
-
-                if check.size != (width, height):
-                    raise ReplacementImageError(
-                        "Replacement image dimensions changed during encoding"
-                    )
-
-            return encoded
-
-    raise ReplacementImageError(
-        f"Could not encode a {width} × {height} blank JPEG "
-        f"within the available {maximum_bytes} bytes"
-    )
+    return encode_jpeg(image, maximum_bytes)
 
 # %% ../nbs/00_core.ipynb #96b8486e
 def prepare_replacement(
     page: PageInfo,
+    content: numpy.ndarray | None = None,
 ) -> ImageReplacement:
     """
-    Prepare a blank encoded replacement for a label page.
+    Prepare an encoded replacement for a label page.
 
     Parameters
     ----------
     page
         Detected label page returned by `find_label_page`.
+    content
+        RGB `uint8` image of the page's size to encode, such as the one
+        returned by `prepare_scanned_area`. If omitted, the page is
+        replaced with a blank white image.
 
     Returns
     -------
     ImageReplacement
-        Encoded blank image and its target storage location.
+        Encoded image and its target storage location.
 
     Raises
     ------
@@ -1225,23 +1467,33 @@ def prepare_replacement(
     UnsafeSegmentError
         If the page segment has an invalid location or length.
     ReplacementImageError
-        If a suitable replacement image cannot be encoded.
+        If `content` does not match the page or a suitable replacement
+        image cannot be encoded.
 
     See Also
     --------
     `validate_label_page_for_replacement`
     `create_blank_jpeg`
+    `encode_jpeg`
     `apply_replacement`
     """
     validate_label_page_for_replacement(page)
 
     allocated_bytes = page.byte_counts[0]
 
-    encoded_image = create_blank_jpeg(
-        width=page.width,
-        height=page.height,
-        maximum_bytes=allocated_bytes,
-    )
+    if content is None:
+        encoded_image = create_blank_jpeg(
+            width=page.width,
+            height=page.height,
+            maximum_bytes=allocated_bytes,
+        )
+    else:
+        if content.shape != (page.height, page.width, 3) or content.dtype != numpy.uint8:
+            raise ReplacementImageError(
+                f"Replacement content of shape {content.shape} and type {content.dtype} "
+                f"does not match a {page.width} × {page.height} RGB page"
+            )
+        encoded_image = encode_jpeg(Image.fromarray(content), allocated_bytes)
 
     return ImageReplacement(
         page_index=page.index,
@@ -1375,6 +1627,98 @@ def apply_replacement(
         stream.seek(replacement.offset)
         stream.write(replacement.encoded_image)
         _write_zeros(stream, padding)
+        stream.flush()
+
+# %% ../nbs/00_core.ipynb #b29101e9
+_IDENTIFYING_TAGS = {
+    65427: "NDPI reference",  # slide reference (ID) recorded by Hamamatsu scanners
+    65468: "NDPI barcode",  # text decoded from the barcode on the slide label
+}
+
+
+def find_identifying_tags(
+    path: str | Path,
+) -> tuple[TagRedaction, ...]:
+    """
+    Locate the values of identifying metadata tags that are not yet empty.
+
+    Tags shared by several pages are reported once.
+
+    Parameters
+    ----------
+    path
+        Path to the slide.
+
+    Returns
+    -------
+    tuple of TagRedaction
+        Locations of the non-empty identifying tag values, in file order.
+
+    See Also
+    --------
+    `redact_tags`
+    `remove_label`
+    """
+    found: dict[int, TagRedaction] = {}
+
+    with tifffile.TiffFile(path) as slide:
+        handle = slide.filehandle
+        for page_or_frame in slide.pages:
+            page = cast(tifffile.TiffPage, page_or_frame)
+            for code, name in _IDENTIFYING_TAGS.items():
+                tag = page.tags.get(code)
+                if tag is None or tag.valueoffset in found:
+                    continue
+                handle.seek(tag.valueoffset)
+                if any(handle.read(tag.valuebytecount)):
+                    found[tag.valueoffset] = TagRedaction(
+                        tag=code,
+                        name=name,
+                        offset=tag.valueoffset,
+                        byte_count=tag.valuebytecount,
+                    )
+
+    return tuple(found[offset] for offset in sorted(found))
+
+# %% ../nbs/00_core.ipynb #5cf38419
+def redact_tags(
+    path: str | Path,
+    redactions: Sequence[TagRedaction],
+) -> None:
+    """
+    Overwrite metadata tag values with zero bytes.
+
+    Parameters
+    ----------
+    path
+        Path to the slide that will be modified.
+    redactions
+        Tag values to clear, as returned by `find_identifying_tags`.
+
+    Raises
+    ------
+    MetadataRedactionError
+        If a tag value lies outside the file.
+
+    See Also
+    --------
+    `find_identifying_tags`
+    `remove_label`
+    """
+    path = Path(path)
+    file_size = path.stat().st_size
+
+    for redaction in redactions:
+        if redaction.offset < 0 or redaction.offset + redaction.byte_count > file_size:
+            raise MetadataRedactionError(
+                f"{redaction.name} value at {redaction.offset}+{redaction.byte_count} "
+                f"lies outside the file ({file_size} bytes)"
+            )
+
+    with path.open("r+b") as stream:
+        for redaction in redactions:
+            stream.seek(redaction.offset)
+            _write_zeros(stream, redaction.byte_count)
         stream.flush()
 
 # %% ../nbs/00_core.ipynb #c6f97a4c
@@ -1515,9 +1859,11 @@ def validate_blank_page(
     path: str | Path,
     page_index: int,
     minimum_mean: float = 250.0,
+    keep: numpy.ndarray | None = None,
+    margin: int = 16,
 ) -> None:
     """
-    Verify that a processed page decodes as a near-white image.
+    Verify that a processed page decodes as near-white outside the kept area.
 
     Parameters
     ----------
@@ -1527,11 +1873,19 @@ def validate_blank_page(
         Zero-based index of the replaced page.
     minimum_mean
         Minimum permitted mean pixel value.
+    keep
+        Boolean mask of pixels kept from the original page, such as the
+        scanned area from `prepare_scanned_area`. If omitted, the whole page
+        must be blank.
+    margin
+        Pixels around `keep` that are not checked, as JPEG compression
+        blurs the edges of the kept area.
 
     Raises
     ------
     ReplacementImageError
-        If the page is empty or its mean intensity is below
+        If the page is empty, nothing is left to check outside the kept
+        area, or the checked pixels' mean intensity is below
         `minimum_mean`.
 
     See Also
@@ -1546,6 +1900,13 @@ def validate_blank_page(
 
     if image.size == 0:
         raise ReplacementImageError("Replacement page decoded to an empty image")
+
+    if keep is not None:
+        grown = Image.fromarray(keep.astype(numpy.uint8) * 255).filter(ImageFilter.MaxFilter(2 * margin + 1))
+        outside = numpy.asarray(grown) == 0
+        if not outside.any():
+            raise ReplacementImageError("No pixels outside the kept area to check")
+        image = image[outside]
 
     if float(image.mean()) < minimum_mean:
         raise ReplacementImageError(
@@ -1599,9 +1960,15 @@ def remove_label(
     output: str | Path | None = None,
     overwrite: bool = False,
     relative_tolerance: float = 0.01,
+    keep_scanned_area: bool = True,
 ) -> AnonymizationResult:
     """
-    Replace the detected label page with a blank image.
+    Remove the label image and identifying metadata from a slide.
+
+    The detected label page is replaced in place: by the part of it that
+    the scanner imaged, on a white background, when the slide maps its
+    scanned area (NDPI), and by a blank image otherwise. Identifying text
+    tags, such as the decoded barcode, are cleared.
 
     Copy mode preserves the source slide and writes an anonymised copy.
     In-place mode modifies the source slide directly.
@@ -1619,6 +1986,9 @@ def remove_label(
         Whether an existing destination may be replaced.
     relative_tolerance
         Maximum relative difference used for aspect-ratio grouping.
+    keep_scanned_area
+        Whether to keep the scanned area of the label page when the slide
+        maps it. If `False`, the page is always blanked.
 
     Returns
     -------
@@ -1639,13 +2009,16 @@ def remove_label(
         If the destination already exists and `overwrite` is `False`.
     ReplacementImageError
         If replacement generation or post-processing validation fails.
+    MetadataRedactionError
+        If identifying metadata cannot be cleared.
 
     See Also
     --------
     `inspect_slide`
     `find_label_page`
+    `prepare_scanned_area`
     `prepare_replacement`
-    `apply_replacement`
+    `find_identifying_tags`
     `AnonymizationResult`
     """
     source = Path(path)
@@ -1656,7 +2029,16 @@ def remove_label(
         info,
         relative_tolerance,
     )
-    replacement = prepare_replacement(label_page)
+    validate_label_page_for_replacement(label_page)
+
+    scanned = (
+        prepare_scanned_area(source, info, label_page, relative_tolerance)
+        if keep_scanned_area
+        else None
+    )
+    keep, content = (None, None) if scanned is None else scanned
+    replacement = prepare_replacement(label_page, content)
+    redactions = find_identifying_tags(source)
 
     destination = prepare_output_path(
         source=source,
@@ -1676,6 +2058,10 @@ def remove_label(
             destination,
             replacement,
         )
+        redact_tags(
+            destination,
+            redactions,
+        )
 
         validate_processed_slide(
             destination,
@@ -1684,7 +2070,13 @@ def remove_label(
         validate_blank_page(
             destination,
             label_page.index,
+            keep=keep,
         )
+        if remaining := find_identifying_tags(destination):
+            raise MetadataRedactionError(
+                "Identifying metadata remains after redaction: "
+                + ", ".join(redaction.name for redaction in remaining)
+            )
 
     except Exception:
         if output_created and destination.exists():
@@ -1703,4 +2095,6 @@ def remove_label(
         ),
         original_bytes=replacement.allocated_bytes,
         replacement_bytes=len(replacement.encoded_image),
+        label_content="blank" if keep is None else "scanned-area",
+        redacted_tags=tuple(sorted({redaction.name for redaction in redactions})),
     )
