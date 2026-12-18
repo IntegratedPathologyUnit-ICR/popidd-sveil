@@ -12,13 +12,13 @@ Sveil currently supports Hamamatsu NDPI and generic TIFF slides. Aperio SVS dete
 
 ## Install
 
-Sveil needs Python 3.11 or later. It is not on PyPI yet, so install it from GitHub:
+Sveil needs Python 3.11 or later. Install it from PyPI:
 
 ```sh
-pip install git+https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil.git
+pip install popidd-sveil
 ```
 
-or add it to a uv project with `uv add git+https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil.git`. The sample slide in `popidd_sveil.data` also needs `pooch`.
+or add it to a uv project with `uv add popidd-sveil`. For the latest development version, install from GitHub instead: `pip install git+https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil.git`. The sample slide in `popidd_sveil.data` also needs `pooch`.
 
 ## How to use
 
@@ -69,7 +69,7 @@ uv run pre-commit install     # on commit: clean notebooks, export the library, 
 
 After editing notebooks, run `uv run nbdev-prepare` to export, test and clean them and to update this README. The documentation shows the outputs stored in the notebooks, so save them with `uv run nbdev-test --save <notebook>`, and preview the site with `uv run nbdev-preview`. For tests with coverage, run `uv run coverage run -m nbdev.test --n-workers 0` and then `uv run coverage report`.
 
-The version is set only in `popidd_sveil/__init__.py`: bump it with `uv run nbdev-bump-version`. Merging a version bump into `main` releases it, once releases are switched on (see `.github/workflows/release.yaml`).
+The version is set only in `popidd_sveil/__init__.py`. To release, bump it in a pull request with `uv run nbdev-bump-version` (`--part 1` for a minor release, `--part 0` for a major one); the pull request's "Release preview" check says whether merging will publish. Merging then publishes to PyPI, after approval of the `pypi` deployment, tags `v<version>` and creates a GitHub Release (see `.github/workflows/release.yaml`). Merges without a version bump publish nothing.
 
 ## Licence
 
