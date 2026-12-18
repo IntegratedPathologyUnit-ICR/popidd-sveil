@@ -1,89 +1,105 @@
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "popidd-sveil"
-version = "0.0.1"
-description = "POPIDD's Sveil: A tool for anonymising histopathology slides"
+dynamic = ["version"]  # read from popidd_sveil/__init__.py (bump with `uv run nbdev-bump-version`)
+description = "POPIDD's Sveil: a tool for anonymising histopathology slides"
 readme = "README.md"
-license = {text = "Apache 2.0"}
-requires-python = ">=3.10"
-authors = [
-    {name = "Ferran Cardoso Rodriguez", email = "ferran.cardoso@icr.ac.uk"}
-]
+requires-python = ">=3.11"  # nbdev 3 itself requires >=3.11
+license = "Apache-2.0"
+authors = [{name = "Ferran Cardoso Rodriguez", email = "ferran.cardoso@icr.ac.uk"}]
 keywords = [
-  "anonymisation",
-  "de-identification",
-  "digital-pathology",
-  "histopathology",
-  "whole-slide-image",
-  "wsi",
-  "svs",
-  "ndpi",
-  "tiff",
+    "anonymisation", "de-identification", "digital-pathology", "histopathology",
+    "whole-slide-image", "wsi", "svs", "ndpi", "tiff",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
+    "Intended Audience :: Science/Research",
     "Natural Language :: English",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3 :: Only",
+    # Keep in step with the CI test matrix (.github/workflows/test.yaml); the PyPI badge reads these.
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
 ]
-
 dependencies = [
     "imagecodecs>=2025.3.30",
     "pillow>=12.3.0",
     "tifffile>=2025.5.10",
 ]
 
-[dependency-groups]
-dev = [
-    "ipykernel",
-    "nbdev",
-    "pytest",
-    "pytest-cov",
-    "pre-commit",
-    "ruff",
-    "mypy",
-    "matplotlib>=3.10.9",
-]
-
 [project.urls]
-Documentation = "https://integratedpathologyunit-icr.github.io/popidd-sveil/"
+# nbdev derives git_url, user/repo and the docs host from these two entries.
 Repository = "https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil"
+Documentation = "https://integratedpathologyunit-icr.github.io/popidd-sveil/"
+Changelog = "https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil/releases"
 Issues = "https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil/issues"
 
+[project.entry-points.nbdev]
+# Lets nbdev (and other nbdev projects) resolve doc links to this package's symbols.
+popidd_sveil = "popidd_sveil._modidx:d"
+
+[tool.setuptools.dynamic]
+version = {attr = "popidd_sveil.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["popidd_sveil"]
+
+[dependency-groups]
+dev = [
+    "nbdev[exec]>=3.3.38",
+    "ipykernel>=7.2.0",
+    "coverage>=7.14.0",
+    "pre-commit>=4.6.0",
+    "ruff>=0.15",
+    "mypy>=1.19",
+]
+# Needed to run the notebooks (downloads a public sample slide); installed by default, see below.
+examples = [
+    "matplotlib>=3.10",
+    "pooch>=1.9.0",
+]
+
+[tool.uv]
+# `uv sync` installs these groups by default, so notebooks, tests and CI all get the sample data loader.
+default-groups = ["dev", "examples"]
+# Rebuild the package metadata when the version in __init__.py changes (it is the single source of truth).
+cache-keys = [{ file = "pyproject.toml" }, { file = "popidd_sveil/__init__.py" }]
+
 [tool.nbdev]
-lib_path = "popidd_sveil"
-nbs_path = "nbs"
-doc_path = "_docs"
-recursive = true
-tst_flags = "notest"
-clean_flag_re = "all_flag"
-git_branch = "main"
+# nbdev 3 reads its settings here; project metadata comes from [project] above.
+# Defaults: nbs_path = "nbs", doc_path = "_docs", recursive = true, tst_flags = "notest",
+# readme_nb = "index.ipynb". Only add keys you need to change.
 
 [tool.ruff]
-line-length = 100
-target-version = "py310"
+line-length = 120
+extend-include = ["*.ipynb"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B","UP"]
+# Errors only (pyflakes + pycodestyle errors), pinned because ruff's default set changes across versions.
+select = ["E4", "E7", "E9", "F"]
+# nbdev idioms: star imports (`from nbdev.showdoc import *`), one-line statements
+# (`import nbdev; nbdev.nbdev_export()`) and redefinitions across notebook cells.
+ignore = ["E402", "E701", "E702", "E731", "F403", "F405", "F811"]
 
-[tool.ruff.lint.per-file-ignores]
-"nbs/*.ipynb" = [
-  "E402","F403"
-]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "--cov=popidd_sveil --cov-report=html --cov-report=term"
+[tool.mypy]
+# Checks the generated library (pre-commit hook and CI); pooch has no type stubs.
+ignore_missing_imports = true
 
 [tool.coverage.run]
+source = ["popidd_sveil"]
 branch = true
-omit = [
-    "*/tests/*",
-]
+omit = ["*/_modidx.py"]
+
+[tool.coverage.report]
+# CI fails below this. Only package code called through imports counts (see the hidden tests in nbs/00_core.ipynb).
+fail_under = 95
+show_missing = true
+skip_covered = true

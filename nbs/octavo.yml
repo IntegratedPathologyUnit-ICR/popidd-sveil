@@ -1,0 +1,11 @@
+math: dollars
+title: popidd-sveil
+site-url: https://integratedpathologyunit-icr.github.io/popidd-sveil
+description: "POPIDD's Sveil: a tool for anonymising histopathology slides"
+open-graph: true
+twitter-card: true
+toc: true
+tools:
+- icon: github
+  href: https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil
+  label: GitHub
