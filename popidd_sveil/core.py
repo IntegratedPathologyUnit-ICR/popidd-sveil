@@ -255,9 +255,12 @@ class AnonymizationResult:
         Operation mode used to process the slide.
     label_pages
         Zero-based indexes of the replaced pages: every page that shows the
-        slide label, such as the label image and the macro.
+        slide label, such as the label image and the macro. Empty for an
+        NDPI slide whose macro had already been removed, of which only the
+        identifying tags are cleared.
     detection_method
-        Name of the rule used to detect the label pages.
+        Name of the rule used to detect the label pages, ``"none"`` when
+        `label_pages` is empty.
     original_bytes
         Number of bytes allocated to the original encoded pages.
     replacement_bytes
@@ -265,7 +268,7 @@ class AnonymizationResult:
     label_content
         What the replaced pages show: ``"scanned-area"`` when the area the
         scanner imaged was kept in the macro (see `prepare_scanned_area`),
-        otherwise ``"blank"``.
+        ``"none"`` when `label_pages` is empty, otherwise ``"blank"``.
     redacted_tags
         Names of the identifying metadata tags that were cleared (see
         `find_identifying_tags`).
@@ -1868,6 +1871,9 @@ def remove_label(
     otherwise. Identifying text tags, such as the decoded barcode, are
     cleared.
 
+    An NDPI slide that has no macro page, because another tool removed it,
+    can still carry the barcode in its tags: those tags alone are cleared.
+
     Copy mode preserves the source slide and writes an anonymised copy.
     In-place mode modifies the source slide directly.
 
@@ -1898,7 +1904,8 @@ def remove_label(
     UnsupportedSlideError
         If the slide format is unsupported.
     LabelNotFoundError
-        If no label page can be detected.
+        If no label page can be detected, unless the slide is an NDPI slide
+        with identifying tags and no page tagged as its macro.
     AmbiguousLabelError
         If the label pages cannot be told apart from other pages.
     UnsupportedLabelEncodingError
@@ -1923,10 +1930,19 @@ def remove_label(
     mode = OperationMode(mode)
 
     info = inspect_slide(source)
-    label_pages = find_label_pages(
-        info,
-        relative_tolerance,
-    )
+    redactions = find_identifying_tags(source)
+    try:
+        label_pages = find_label_pages(
+            info,
+            relative_tolerance,
+        )
+    except LabelNotFoundError:
+        # Clear the tags alone only when the slide records that it has no macro (NDPI scanners tag the macro with a
+        # magnification of -1), so that a macro the detector missed is never left behind as if the slide were clean
+        macro_tagged = any(page.magnification == -1.0 for page in info.pages)
+        if not redactions or info.format is not SlideFormat.NDPI or macro_tagged:
+            raise
+        label_pages = ()
 
     replacements = []
     keeps = []
@@ -1940,7 +1956,6 @@ def remove_label(
         keep, content = (None, None) if scanned is None else scanned
         replacements.append(prepare_replacement(source, page, content))
         keeps.append(keep)
-    redactions = find_identifying_tags(source)
 
     destination = prepare_output_path(
         source=source,
@@ -1996,9 +2011,13 @@ def remove_label(
         detection_method=label_detection_method(
             info,
             label_pages[0],
-        ),
+        ) if label_pages else "none",
         original_bytes=sum(sum(replacement.allocated_bytes) for replacement in replacements),
         replacement_bytes=sum(len(segment) for replacement in replacements for segment in replacement.segments),
-        label_content="blank" if all(keep is None for keep in keeps) else "scanned-area",
+        label_content=(
+            "none" if not label_pages
+            else "blank" if all(keep is None for keep in keeps)
+            else "scanned-area"
+        ),
         redacted_tags=tuple(sorted({redaction.name for redaction in redactions})),
     )
