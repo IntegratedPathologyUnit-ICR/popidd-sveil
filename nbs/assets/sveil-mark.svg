@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="sveil-mark-title sveil-mark-desc">
+  <title id="sveil-mark-title">POPIDD SVEIL: fragmented identity</title>
+  <desc id="sveil-mark-desc">A horizontal pathology slide: its saffron label disintegrates into scattered fragments to the left while its pink specimen remains intact.</desc>
+  <rect width="128" height="128" rx="28.16" fill="#0F2F42"/>
+  <rect x="7" y="36" width="114" height="56" rx="12.3" fill="none" stroke="#F4F1E8" stroke-width="6"/>
+  <g transform="translate(4)">
+    <!-- label retains its right edge but its left boundary has broken apart -->
+    <path d="M35 43H55V85H35l-3-6 4-6-5-6 5-7-4-7 4-5z" fill="#F4C430"/>
+    <!-- asymmetric detached shreds, diminishing toward the left -->
+    <g fill="#F4C430">
+      <rect x="24" y="44" width="7" height="5" rx="1" transform="rotate(-8 27.5 46.5)"/>
+      <rect x="18" y="54" width="10" height="4" rx="1" transform="rotate(8 23 56)"/>
+      <rect x="25" y="63" width="5" height="7" rx="1" transform="rotate(-13 27.5 66.5)"/>
+      <rect x="19" y="74" width="9" height="4" rx="1" transform="rotate(-7 23.5 76)"/>
+      <rect x="26" y="81" width="5" height="4" rx="1" transform="rotate(12 28.5 83)"/>
+    </g>
+    <g fill="#0E9594">
+      <rect x="13" y="47" width="4" height="4" rx=".7" transform="rotate(12 15 49)"/>
+      <rect x="11" y="62" width="5" height="3" rx=".7" transform="rotate(-14 13.5 63.5)"/>
+      <rect x="14" y="81" width="3" height="4" rx=".7"/>
+    </g>
+    <!-- a few disappearing identity strokes on the surviving label -->
+    <path d="M43 54h7M43 64h5M43 74h7" stroke="#0F2F42" stroke-width="3.2" stroke-linecap="round"/>
+  </g>
+  <!-- the specimen, intact -->
+  <path d="M80 48.883416c7-5 14-1 16 4 8-1 14 6 11 13 3 8-3 14-11 14-7 4-14 1-17-5-8-1-11-8-7-14-1-5 3-10 8-12z" fill="#DF8790"/>
+</svg>

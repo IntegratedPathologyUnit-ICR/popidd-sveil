@@ -5,6 +5,9 @@ description: "POPIDD's Sveil: a tool for anonymising histopathology slides"
 open-graph: true
 twitter-card: true
 toc: true
+css: styles.css  # POPIDD palette, shared with popidd-spot
+logo: assets/sveil-mark.svg
+favicon: assets/sveil-mark.svg
 tools:
 - icon: github
   href: https://github.com/IntegratedPathologyUnit-ICR/popidd-sveil
